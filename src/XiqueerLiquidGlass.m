@@ -17,7 +17,7 @@
 // them, and step 2 added a second capsule. Result: system buttons +
 // custom buttons, offset from each other, two capsule outlines.
 //
-// Fix in -5:  one source of truth per hierarchy.
+// Fix in -5: one source of truth per hierarchy.
 //   - If a UITabBar with items exists inside CYTabBar (or self is one),
 //     the system bar is the only bar: no plugin capsule, and custom
 //     button content outside the system buttons is hidden recursively.
@@ -29,6 +29,7 @@
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 
 static const NSInteger XQGlassTag = 0x5851474C; // 'XQGL'
 

@@ -1,4 +1,4 @@
-// XiqueerLiquidGlass-8 — reconstructed from XiqueerLiquidGlass-3.dylib
+// XiqueerLiquidGlass-9 — reconstructed from XiqueerLiquidGlass-3.dylib
 // (70,544 bytes, arm64) and fixed for the double tab bar.
 //
 // What -3 did (reverse-engineered, see README):
@@ -51,7 +51,6 @@ static BOOL XQClassNameHasPrefix(id obj, NSString *prefix) {
 
 static BOOL XQIsSystemTabBarView(UIView *view) {
     return XQClassNameHasPrefix(view, @"_UI") ||
-           XQClassNameHasPrefix(view, @"_Tt") ||
            XQClassNameHasPrefix(view, @"UITabBar");
 }
 
@@ -315,23 +314,8 @@ static void XQClearHostBackgrounds(UIView *view, UITabBar *tabBar) {
         XQClearViewBackground(tabBar);
         tabBar.barTintColor = [UIColor clearColor];
         tabBar.translucent = YES;
-        if (@available(iOS 15.0, *)) {
-            if (tabBar.standardAppearance.shadowColor != nil ||
-                tabBar.standardAppearance.shadowImage != nil) {
-                UITabBarAppearance *app = [tabBar.standardAppearance copy];
-                app.shadowColor = nil;
-                app.shadowImage = nil;
-                tabBar.standardAppearance = app;
-            }
-            if (tabBar.scrollEdgeAppearance != nil &&
-                (tabBar.scrollEdgeAppearance.shadowColor != nil ||
-                 tabBar.scrollEdgeAppearance.shadowImage != nil)) {
-                UITabBarAppearance *app = [tabBar.scrollEdgeAppearance copy];
-                app.shadowColor = nil;
-                app.shadowImage = nil;
-                tabBar.scrollEdgeAppearance = app;
-            }
-        }
+        tabBar.backgroundImage = [[UIImage alloc] init];
+        tabBar.shadowImage = [[UIImage alloc] init];
         // Full-width bar background chrome: clear only the full-width
         // background itself. v8: inners are not hidden or restored
         // (pill/capsule live there; touching them broke both ways).
@@ -380,6 +364,107 @@ static void XQRemoveCapsule(UIView *view) {
     if (capsule != nil) {
         XQHideView(capsule);
     }
+}
+
+
+// ---------- v9: WeChat-style native liquid glass details ----------
+//
+// Reference (WeChat iOS 26 tab bar video): floating glass capsule
+// close to the screen bottom (~10pt gap, ~14pt side margins), gray
+// selected pill that slides/stretches between tabs, selected icon
+// solid black, unselected icons black outline, page content runs
+// under the capsule and shows through the glass.
+//
+// v8 restored the single system icon set; v9 only aligns geometry
+// and selection on top of it. The hide logic is untouched. Note v7
+// broke icons via its hide recursion, not via selectedItem sync;
+// the sync returns here on its own, without forced layout, so the
+// system's pill slide animation is not snapped.
+
+static void XQStyleSystemTabBar(UITabBar *tabBar) {
+    // Selected solid black, unselected black outline: both black,
+    // distinction comes from the pill and the filled selected glyph.
+    tabBar.tintColor = [UIColor blackColor];
+    tabBar.unselectedItemTintColor = [UIColor blackColor];
+    tabBar.itemPositioning = UITabBarItemPositioningFill;
+    tabBar.itemSpacing = 0;
+}
+
+// The host container anchors to the window bottom, but the system
+// bar's frame includes the home-indicator safe area, so the glass
+// capsule floats ~34pt above the screen bottom. Shift the bar down
+// so the capsule bottom sits ~10pt from the screen bottom, like
+// WeChat. Self-correcting: computed from the current window-space
+// bottom every layout, so repeated calls never accumulate.
+static void XQAlignSystemTabBar(UITabBar *tabBar) {
+    UIWindow *window = tabBar.window;
+    if (window == nil || tabBar.superview == nil) {
+        return;
+    }
+    CGRect frame = [tabBar convertRect:tabBar.bounds toView:window];
+    CGFloat safeBottom = window.safeAreaInsets.bottom;
+    CGFloat targetBottom = window.bounds.size.height +
+                           MAX(safeBottom - 10, 0);
+    CGFloat delta = targetBottom - CGRectGetMaxY(frame);
+    if (fabs(delta) > 0.5 && fabs(delta) <= 48) {
+        CGRect newFrame = tabBar.frame;
+        newFrame.origin.y += delta;
+        tabBar.frame = newFrame;
+    }
+}
+
+static UITabBarController *XQFindTabBarController(UIViewController *vc) {
+    if ([vc isKindOfClass:[UITabBarController class]]) {
+        return (UITabBarController *)vc;
+    }
+    for (UIViewController *child in vc.childViewControllers) {
+        UITabBarController *found = XQFindTabBarController(child);
+        if (found != nil) {
+            return found;
+        }
+    }
+    if (vc.presentedViewController != nil) {
+        return XQFindTabBarController(vc.presentedViewController);
+    }
+    return nil;
+}
+
+// Host tab switches do not always sync the system bar's
+// selectedItem, leaving the gray pill on the old tab. Align it to
+// the controller index inside an animation block so the pill
+// slides to the new tab instead of jumping. No forced layout:
+// layoutIfNeeded here would snap the pill mid-animation.
+static void XQSyncSelectedPill(UITabBarController *controller) {
+    if (controller == nil) {
+        return;
+    }
+    UITabBar *tabBar = controller.tabBar;
+    if (tabBar == nil || tabBar.items.count == 0) {
+        UIWindow *window = controller.view.window;
+        tabBar = window != nil ? XQFindSystemTabBar(window) : nil;
+    }
+    if (tabBar == nil || tabBar.items.count == 0) {
+        return;
+    }
+    NSUInteger index = controller.selectedIndex;
+    if (index >= tabBar.items.count) {
+        return;
+    }
+    UITabBarItem *item = tabBar.items[index];
+    if (tabBar.selectedItem == item) {
+        return;
+    }
+    [UIView animateWithDuration:0.35
+                          delay:0
+         usingSpringWithDamping:0.85
+          initialSpringVelocity:0
+                        options:UIViewAnimationOptionCurveEaseInOut |
+                                UIViewAnimationOptionAllowUserInteraction
+                     animations:^{
+                         tabBar.selectedItem = item;
+                         [tabBar layoutIfNeeded];
+                     }
+                     completion:nil];
 }
 
 // ---------- plugin capsule (only when there is no system bar) ----------
@@ -486,7 +571,7 @@ static BOOL XQIsHostBarView(UIView *view) {
 static void XQClearBottomStripsInView(UIView *view, UIWindow *window) {
     for (UIView *sub in view.subviews) {
         if (sub.tag == XQGlassTag || XQIsHostBarView(sub) ||
-            XQIsSystemTabBarView(sub)) {
+            [sub isKindOfClass:[UITabBar class]]) {
             continue;
         }
         CGRect frame = [sub convertRect:sub.bounds toView:window];
@@ -540,6 +625,11 @@ static void XQExtendContentToBottom(UIView *view, UIWindow *window,
             if (inset.bottom < reserve) {
                 inset.bottom = reserve;
                 scrollView.contentInset = inset;
+                UIEdgeInsets indicator = scrollView.verticalScrollIndicatorInsets;
+                if (indicator.bottom < reserve) {
+                    indicator.bottom = reserve;
+                    scrollView.verticalScrollIndicatorInsets = indicator;
+                }
             }
         }
         XQExtendContentToBottom(sub, window, reserve);
@@ -627,6 +717,8 @@ static void xq_cyTabBarLayoutSubviews(id self, SEL _cmd) {
         XQHideCustomContentInTabBar(tabBar, NO);
         XQClearHostBackgrounds(view, tabBar);
         XQEnsureBarVisible(view, tabBar);
+        XQStyleSystemTabBar(tabBar);
+        XQAlignSystemTabBar(tabBar);
         XQHideCustomButtonsInWindow(view.window);
     } else {
         XQApplyGlassCapsuleToView(view);
@@ -645,6 +737,8 @@ static void xq_kgoTabBarLayoutSubviews(id self, SEL _cmd) {
         XQHideCustomContentInTabBar(view, NO);
         XQClearHostBackgrounds(view, (UITabBar *)view);
         XQEnsureBarVisible(view, (UITabBar *)view);
+        XQStyleSystemTabBar((UITabBar *)view);
+        XQAlignSystemTabBar((UITabBar *)view);
         XQHideCustomButtonsInWindow(view.window);
     } else {
         UITabBar *tabBar = XQFindSystemTabBar(view);
@@ -654,6 +748,8 @@ static void xq_kgoTabBarLayoutSubviews(id self, SEL _cmd) {
             XQHideCustomContentInTabBar(tabBar, NO);
             XQClearHostBackgrounds(view, tabBar);
             XQEnsureBarVisible(view, tabBar);
+        XQStyleSystemTabBar(tabBar);
+        XQAlignSystemTabBar(tabBar);
         XQHideCustomButtonsInWindow(view.window);
         } else {
             XQApplyGlassCapsuleToView(view);
@@ -671,6 +767,9 @@ static void xq_kgoTabBarLayoutSubviews(id self, SEL _cmd) {
 static void XQHealBarsInView(UIView *view) {
     if ([view isKindOfClass:[UIWindow class]]) {
         XQNormalizePageBottoms((UIWindow *)view);
+        UITabBarController *controller = XQFindTabBarController(
+            ((UIWindow *)view).rootViewController);
+        XQSyncSelectedPill(controller);
     }
     NSString *className = NSStringFromClass([view class]);
     BOOL isHostBar = [className isEqualToString:@"CYTabBar"] ||
@@ -681,7 +780,12 @@ static void XQHealBarsInView(UIView *view) {
         view.hidden = NO;
         view.alpha = 1;
         [view setNeedsLayout];
-        [view layoutIfNeeded];
+        if (!isSystemBar) {
+            // Host container only: forcing the system bar's layout
+            // would snap the selected pill instead of letting it
+            // slide to the new tab.
+            [view layoutIfNeeded];
+        }
     }
     for (UIView *sub in view.subviews) {
         XQHealBarsInView(sub);
@@ -726,29 +830,15 @@ static void xq_kgoDidMoveToWindow(id self, SEL _cmd) {
     }
 }
 
-static void XQSyncSelectedTabBarItem(UITabBarController *tbc) {
-    if (![tbc isKindOfClass:[UITabBarController class]]) {
-        return;
-    }
-    NSUInteger idx = tbc.selectedIndex;
-    UITabBar *bar = tbc.tabBar;
-    if (bar != nil && idx < bar.items.count) {
-        UITabBarItem *target = bar.items[idx];
-        if (bar.selectedItem != target) {
-            bar.selectedItem = target;
-        }
-    }
-}
-
 static void xq_setSelectedIndex(id self, SEL _cmd, NSUInteger index) {
     orig_setSelectedIndex(self, _cmd, index);
-    XQSyncSelectedTabBarItem((UITabBarController *)self);
+    XQSyncSelectedPill((UITabBarController *)self);
     XQScheduleBarHeal();
 }
 
 static void xq_setSelectedViewController(id self, SEL _cmd, id controller) {
     orig_setSelectedViewController(self, _cmd, controller);
-    XQSyncSelectedTabBarItem((UITabBarController *)self);
+    XQSyncSelectedPill((UITabBarController *)self);
     XQScheduleBarHeal();
 }
 

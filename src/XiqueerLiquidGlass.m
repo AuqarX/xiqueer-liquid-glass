@@ -1,4 +1,4 @@
-// XiqueerLiquidGlass-4 — reconstructed from XiqueerLiquidGlass-3.dylib
+// XiqueerLiquidGlass-5 — reconstructed from XiqueerLiquidGlass-3.dylib
 // (70,544 bytes, arm64) and fixed for the double tab bar.
 //
 // What -3 did (reverse-engineered, see README):
@@ -17,7 +17,7 @@
 // them, and step 2 added a second capsule. Result: system buttons +
 // custom buttons, offset from each other, two capsule outlines.
 //
-// Fix in -4: one source of truth per hierarchy.
+// Fix in -5:  one source of truth per hierarchy.
 //   - If a UITabBar with items exists inside CYTabBar (or self is one),
 //     the system bar is the only bar: no plugin capsule, and custom
 //     button content outside the system buttons is hidden recursively.

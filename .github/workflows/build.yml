@@ -15,8 +15,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="v5"
+          TAG="v6"
           gh release create "$TAG" XiqueerLiquidGlass.dylib \
-            --title "XiqueerLiquidGlass v5" \
-            --notes "喜鹊儿液态玻璃底栏插件 v5：修复双底栏重叠、去掉原底栏灰色区域、切换 tab 底栏常驻、四页底部统一。" \
+            --title "XiqueerLiquidGlass v6" \
+            --notes "喜鹊儿液态玻璃底栏插件 v6：全窗口强制隐藏自定义按钮修复图标文字双份，含 v5 去灰条、切 tab 常驻、四页底部统一。" \
             || gh release upload "$TAG" XiqueerLiquidGlass.dylib --clobber

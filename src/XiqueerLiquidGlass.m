@@ -36,6 +36,11 @@ static id (*orig_objectForInfoDictionaryKey)(id, SEL, id);
 static id (*orig_infoDictionary)(id, SEL);
 static void (*orig_cyLayoutSubviews)(id, SEL);
 static void (*orig_kgoLayoutSubviews)(id, SEL);
+static void (*orig_cyDidMoveToWindow)(id, SEL);
+static void (*orig_kgoDidMoveToWindow)(id, SEL);
+static void (*orig_setSelectedIndex)(id, SEL, NSUInteger);
+static void (*orig_setSelectedViewController)(id, SEL, id);
+static void (*orig_viewDidLayoutSubviews)(id, SEL);
 
 // ---------- helpers ----------
 
@@ -140,6 +145,110 @@ static void XQHideCustomContentOutsideTabBar(UIView *view, UITabBar *tabBar) {
     }
 }
 
+// Clear the host's own bottom gray strip so only the glass capsule
+// floats over content: container, bottom-strip ancestors/siblings,
+// and the system bar's full-width background chrome. The system
+// capsule (UIVisualEffectView inside the tab bar) is left alone.
+static BOOL XQIsBottomStrip(UIView *view) {
+    UIWindow *window = view.window;
+    if (window == nil) {
+        return NO;
+    }
+    CGRect frame = [view convertRect:view.bounds toView:window];
+    return frame.size.width >= window.bounds.size.width * 0.8 &&
+           frame.size.height <= 140 &&
+           CGRectGetMaxY(frame) >= window.bounds.size.height - 2;
+}
+
+static void XQClearViewBackground(UIView *view) {
+    view.backgroundColor = [UIColor clearColor];
+    view.opaque = NO;
+    view.layer.backgroundColor = [UIColor clearColor].CGColor;
+}
+
+static void XQClearHostBackgrounds(UIView *view, UITabBar *tabBar) {
+    XQClearViewBackground(view);
+    // Ancestors that form the bottom strip (host container chain).
+    UIView *ancestor = view.superview;
+    while (ancestor != nil && ![ancestor isKindOfClass:[UIWindow class]]) {
+        if (XQIsBottomStrip(ancestor) ||
+            XQClassNameHasPrefix(ancestor, @"CY") ||
+            XQClassNameHasPrefix(ancestor, @"KGO")) {
+            XQClearViewBackground(ancestor);
+            // Sibling background views in the same strip.
+            for (UIView *sibling in ancestor.subviews) {
+                if (sibling == view || sibling == tabBar ||
+                    sibling.tag == XQGlassTag ||
+                    XQContainsView(sibling, view) ||
+                    (tabBar != nil && XQContainsView(sibling, tabBar))) {
+                    continue;
+                }
+                if (XQIsBottomStrip(sibling) &&
+                    ![sibling isKindOfClass:[UIControl class]]) {
+                    XQClearViewBackground(sibling);
+                    if (![sibling isKindOfClass:[UIVisualEffectView class]]) {
+                        sibling.hidden = YES;
+                        sibling.alpha = 0;
+                    }
+                }
+            }
+        }
+        ancestor = ancestor.superview;
+    }
+    if (tabBar != nil) {
+        XQClearViewBackground(tabBar);
+        tabBar.barTintColor = [UIColor clearColor];
+        tabBar.translucent = YES;
+        tabBar.backgroundImage = [[UIImage alloc] init];
+        tabBar.shadowImage = [[UIImage alloc] init];
+        // Full-width bar background chrome: clear it, keep effect views.
+        for (UIView *sub in tabBar.subviews) {
+            if (XQClassNameHasPrefix(sub, @"_UIBarBackground") ||
+                XQClassNameHasPrefix(sub, @"_UITabBarBackground")) {
+                XQClearViewBackground(sub);
+                for (UIView *inner in sub.subviews) {
+                    if (![inner isKindOfClass:[UIVisualEffectView class]]) {
+                        inner.hidden = YES;
+                        inner.alpha = 0;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Tab switches must never lose the bar: hosts commonly toggle
+// hidden/alpha on the container or system bar during the switch and
+// may not trigger another layout afterwards. Force the bar, its
+// system buttons and the glass effect back visible; custom content
+// stays hidden by the callers. Bar-background chrome stays cleared
+// (only its non-effect inners were hidden, never the effect view).
+static void XQEnsureBarVisible(UIView *view, UITabBar *tabBar) {
+    view.hidden = NO;
+    view.alpha = 1;
+    if (tabBar == nil) {
+        return;
+    }
+    tabBar.hidden = NO;
+    tabBar.alpha = 1;
+    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:tabBar];
+    while (stack.count > 0) {
+        UIView *current = stack.lastObject;
+        [stack removeLastObject];
+        for (UIView *sub in current.subviews) {
+            if (sub.tag == XQGlassTag) {
+                continue;
+            }
+            if (XQIsSystemTabBarView(sub) ||
+                [sub isKindOfClass:[UIVisualEffectView class]]) {
+                sub.hidden = NO;
+                sub.alpha = 1;
+                [stack addObject:sub];
+            }
+        }
+    }
+}
+
 static void XQRemoveCapsule(UIView *view) {
     UIView *capsule = [view viewWithTag:XQGlassTag];
     if (capsule != nil) {
@@ -229,6 +338,134 @@ static void XQApplyGlassCapsuleToView(UIView *view) {
     capsule.layer.cornerCurve = kCACornerCurveContinuous;
 }
 
+// ---------- per-page bottom normalization ----------
+//
+// Each tab page reserves a different bottom strip (tall gray on
+// home/messages/me, short white on schedule): the child page view
+// ends above the bar and whatever is behind it shows through, so
+// the strip height/color changes per tab. Normalize every page the
+// same way: clear/hide any full-width bottom strip anywhere in the
+// window, stretch full-width content views down to the window
+// bottom so page content runs under the capsule, give scroll views
+// a bottom inset so their last rows can scroll clear of it, and
+// anchor the bar container to the window bottom so the capsule
+// sits in the same place on every tab.
+
+static BOOL XQIsHostBarView(UIView *view) {
+    NSString *className = NSStringFromClass([view class]);
+    return [className isEqualToString:@"CYTabBar"] ||
+           [className isEqualToString:@"KGOTabBar"];
+}
+
+static void XQClearBottomStripsInView(UIView *view, UIWindow *window) {
+    for (UIView *sub in view.subviews) {
+        if (sub.tag == XQGlassTag || XQIsHostBarView(sub) ||
+            [sub isKindOfClass:[UITabBar class]]) {
+            continue;
+        }
+        CGRect frame = [sub convertRect:sub.bounds toView:window];
+        BOOL bottomStrip =
+            frame.size.width >= window.bounds.size.width * 0.8 &&
+            frame.size.height <= 180 &&
+            CGRectGetMaxY(frame) >= window.bounds.size.height - 2 &&
+            CGRectGetMinY(frame) > window.bounds.size.height * 0.5;
+        if (bottomStrip &&
+            ![sub isKindOfClass:[UIControl class]] &&
+            ![sub isKindOfClass:[UILabel class]] &&
+            ![sub isKindOfClass:[UIImageView class]] &&
+            ![sub isKindOfClass:[UIScrollView class]]) {
+            XQClearViewBackground(sub);
+            if (sub.subviews.count == 0 &&
+                ![sub isKindOfClass:[UIVisualEffectView class]]) {
+                sub.hidden = YES;
+                sub.alpha = 0;
+            }
+        }
+        XQClearBottomStripsInView(sub, window);
+    }
+}
+
+static void XQExtendContentToBottom(UIView *view, UIWindow *window,
+                                    CGFloat reserve) {
+    for (UIView *sub in view.subviews) {
+        if (sub.tag == XQGlassTag || XQIsHostBarView(sub) ||
+            [sub isKindOfClass:[UITabBar class]]) {
+            continue;
+        }
+        CGRect frame = [sub convertRect:sub.bounds toView:window];
+        CGFloat windowHeight = window.bounds.size.height;
+        BOOL fullWidthContent =
+            frame.size.width >= window.bounds.size.width * 0.8 &&
+            frame.size.height > 200 &&
+            CGRectGetMinY(frame) < windowHeight - reserve &&
+            CGRectGetMaxY(frame) < windowHeight - 1 &&
+            CGRectGetMaxY(frame) > windowHeight - 220;
+        if (fullWidthContent) {
+            CGRect newFrame = sub.frame;
+            newFrame.size.height += windowHeight - CGRectGetMaxY(frame);
+            sub.frame = newFrame;
+            frame = [sub convertRect:sub.bounds toView:window];
+        }
+        if ([sub isKindOfClass:[UIScrollView class]] &&
+            frame.size.width >= window.bounds.size.width * 0.8 &&
+            CGRectGetMaxY(frame) >= windowHeight - 2) {
+            UIScrollView *scrollView = (UIScrollView *)sub;
+            UIEdgeInsets inset = scrollView.contentInset;
+            if (inset.bottom < reserve) {
+                inset.bottom = reserve;
+                scrollView.contentInset = inset;
+            }
+        }
+        XQExtendContentToBottom(sub, window, reserve);
+    }
+}
+
+static void XQAnchorBarToWindowBottom(UIView *view, UIWindow *window) {
+    if (view.superview == nil) {
+        return;
+    }
+    CGRect frame = [view convertRect:view.bounds toView:window];
+    CGFloat delta = window.bounds.size.height - CGRectGetMaxY(frame);
+    if (fabs(delta) > 0.5 && fabs(delta) <= 180) {
+        CGRect newFrame = view.frame;
+        newFrame.origin.y += delta;
+        view.frame = newFrame;
+    }
+}
+
+static void XQNormalizePageBottoms(UIWindow *window) {
+    UITabBar *tabBar = XQFindSystemTabBar(window);
+    CGFloat reserve = 84;
+    if (tabBar != nil) {
+        CGRect barFrame = [tabBar convertRect:tabBar.bounds toView:window];
+        reserve = MIN(MAX(window.bounds.size.height -
+                          CGRectGetMinY(barFrame) + 8, 64), 140);
+    }
+    XQClearViewBackground(window);
+    XQClearBottomStripsInView(window, window);
+    XQExtendContentToBottom(window, window, reserve);
+    // Capsule in the same place on every tab: host container (and a
+    // free-standing system bar) anchored to the window bottom.
+    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:window];
+    while (stack.count > 0) {
+        UIView *current = stack.lastObject;
+        [stack removeLastObject];
+        for (UIView *sub in current.subviews) {
+            if (XQIsHostBarView(sub)) {
+                XQAnchorBarToWindowBottom(sub, window);
+                continue;
+            }
+            if (sub == tabBar &&
+                ![sub.superview isKindOfClass:[UITabBar class]] &&
+                !XQIsHostBarView(sub.superview)) {
+                XQAnchorBarToWindowBottom(sub, window);
+                continue;
+            }
+            [stack addObject:sub];
+        }
+    }
+}
+
 // ---------- hooks ----------
 
 static id xq_objectForInfoDictionaryKey(id self, SEL _cmd, id key) {
@@ -259,8 +496,12 @@ static void xq_cyTabBarLayoutSubviews(id self, SEL _cmd) {
         view.opaque = NO;
         XQHideCustomContentOutsideTabBar(view, tabBar);
         XQHideCustomContentInTabBar(tabBar, NO);
+        XQClearHostBackgrounds(view, tabBar);
+        XQEnsureBarVisible(view, tabBar);
     } else {
         XQApplyGlassCapsuleToView(view);
+        XQClearHostBackgrounds(view, nil);
+        XQEnsureBarVisible(view, nil);
     }
 }
 
@@ -272,16 +513,107 @@ static void xq_kgoTabBarLayoutSubviews(id self, SEL _cmd) {
         view.backgroundColor = [UIColor clearColor];
         view.opaque = NO;
         XQHideCustomContentInTabBar(view, NO);
+        XQClearHostBackgrounds(view, (UITabBar *)view);
+        XQEnsureBarVisible(view, (UITabBar *)view);
     } else {
         UITabBar *tabBar = XQFindSystemTabBar(view);
         if (tabBar != nil) {
             XQRemoveCapsule(view);
             XQHideCustomContentOutsideTabBar(view, tabBar);
             XQHideCustomContentInTabBar(tabBar, NO);
+            XQClearHostBackgrounds(view, tabBar);
+            XQEnsureBarVisible(view, tabBar);
         } else {
             XQApplyGlassCapsuleToView(view);
+            XQClearHostBackgrounds(view, nil);
+            XQEnsureBarVisible(view, nil);
         }
     }
+}
+
+// After a tab switch the host may re-parent the bar, swap in a fresh
+// container, or leave it hidden without another layout pass. Scan the
+// window for host containers / system bars and force a relayout,
+// which re-runs the layout hooks above (capsule re-added if missing,
+// visibility restored). Run once now and once after the transition.
+static void XQHealBarsInView(UIView *view) {
+    if ([view isKindOfClass:[UIWindow class]]) {
+        XQNormalizePageBottoms((UIWindow *)view);
+    }
+    NSString *className = NSStringFromClass([view class]);
+    BOOL isHostBar = [className isEqualToString:@"CYTabBar"] ||
+                     [className isEqualToString:@"KGOTabBar"];
+    BOOL isSystemBar = [view isKindOfClass:[UITabBar class]] &&
+                       ((UITabBar *)view).items.count > 0;
+    if (isHostBar || isSystemBar) {
+        view.hidden = NO;
+        view.alpha = 1;
+        [view setNeedsLayout];
+        [view layoutIfNeeded];
+    }
+    for (UIView *sub in view.subviews) {
+        XQHealBarsInView(sub);
+    }
+}
+
+static void XQScheduleBarHeal(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        for (UIWindow *window in [UIApplication sharedApplication].windows) {
+            XQHealBarsInView(window);
+        }
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(0.35 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        for (UIWindow *window in [UIApplication sharedApplication].windows) {
+            XQHealBarsInView(window);
+        }
+    });
+}
+
+static void xq_cyDidMoveToWindow(id self, SEL _cmd) {
+    orig_cyDidMoveToWindow(self, _cmd);
+    if (((UIView *)self).window != nil) {
+        XQScheduleBarHeal();
+    }
+}
+
+static void xq_kgoDidMoveToWindow(id self, SEL _cmd) {
+    orig_kgoDidMoveToWindow(self, _cmd);
+    if (((UIView *)self).window != nil) {
+        XQScheduleBarHeal();
+    }
+}
+
+static void xq_setSelectedIndex(id self, SEL _cmd, NSUInteger index) {
+    orig_setSelectedIndex(self, _cmd, index);
+    XQScheduleBarHeal();
+}
+
+static void xq_setSelectedViewController(id self, SEL _cmd, id controller) {
+    orig_setSelectedViewController(self, _cmd, controller);
+    XQScheduleBarHeal();
+}
+
+// Auto Layout may re-shorten a page view after our stretch; re-run
+// normalization after each page layout. Guarded against re-entry:
+// stretching triggers one more layout, which then finds nothing
+// left to change.
+static BOOL XQNormalizing = NO;
+static void xq_viewDidLayoutSubviews(id self, SEL _cmd) {
+    orig_viewDidLayoutSubviews(self, _cmd);
+    if (XQNormalizing) {
+        return;
+    }
+    UIView *view = ((UIViewController *)self).view;
+    UIWindow *window = view.window;
+    if (window == nil ||
+        view.bounds.size.width < window.bounds.size.width * 0.8) {
+        return;
+    }
+    XQNormalizing = YES;
+    XQNormalizePageBottoms(window);
+    XQNormalizing = NO;
 }
 
 static void XQHookMethod(Class cls, SEL sel, IMP imp, IMP *orig) {
@@ -312,6 +644,9 @@ static void XiqueerLiquidGlassInit(void) {
         XQHookMethod(cyClass, @selector(layoutSubviews),
                      (IMP)xq_cyTabBarLayoutSubviews,
                      (IMP *)&orig_cyLayoutSubviews);
+        XQHookMethod(cyClass, @selector(didMoveToWindow),
+                     (IMP)xq_cyDidMoveToWindow,
+                     (IMP *)&orig_cyDidMoveToWindow);
 
         Class kgoClass = NSClassFromString(@"KGOTabBar");
         // If KGOTabBar subclasses CYTabBar it inherits the CY hook;
@@ -321,7 +656,25 @@ static void XiqueerLiquidGlassInit(void) {
             XQHookMethod(kgoClass, @selector(layoutSubviews),
                          (IMP)xq_kgoTabBarLayoutSubviews,
                          (IMP *)&orig_kgoLayoutSubviews);
+            XQHookMethod(kgoClass, @selector(didMoveToWindow),
+                         (IMP)xq_kgoDidMoveToWindow,
+                         (IMP *)&orig_kgoDidMoveToWindow);
         }
+
+        // Tab switches: heal after selection changes even when the
+        // host does not lay the bar out again.
+        XQHookMethod([UITabBarController class],
+                     @selector(setSelectedIndex:),
+                     (IMP)xq_setSelectedIndex,
+                     (IMP *)&orig_setSelectedIndex);
+        XQHookMethod([UITabBarController class],
+                     @selector(setSelectedViewController:),
+                     (IMP)xq_setSelectedViewController,
+                     (IMP *)&orig_setSelectedViewController);
+        XQHookMethod([UIViewController class],
+                     @selector(viewDidLayoutSubviews),
+                     (IMP)xq_viewDidLayoutSubviews,
+                     (IMP *)&orig_viewDidLayoutSubviews);
 
         Class configClass = NSClassFromString(@"CYTabBarConfig");
         if (configClass != Nil) {

@@ -18,5 +18,5 @@ jobs:
           TAG="v5"
           gh release create "$TAG" XiqueerLiquidGlass.dylib \
             --title "XiqueerLiquidGlass v5" \
-            --notes "喜鹊儿液态玻璃底栏插件 v5：修复双底栏重叠，只留一份。" \
+            --notes "喜鹊儿液态玻璃底栏插件 v5：修复双底栏重叠、去掉原底栏灰色区域、切换 tab 底栏常驻、四页底部统一。" \
             || gh release upload "$TAG" XiqueerLiquidGlass.dylib --clobber

@@ -1,4 +1,4 @@
-// XiqueerLiquidGlass-7 — reconstructed from XiqueerLiquidGlass-3.dylib
+// XiqueerLiquidGlass-8 — reconstructed from XiqueerLiquidGlass-3.dylib
 // (70,544 bytes, arm64) and fixed for the double tab bar.
 //
 // What -3 did (reverse-engineered, see README):
@@ -42,7 +42,6 @@ static void (*orig_kgoDidMoveToWindow)(id, SEL);
 static void (*orig_setSelectedIndex)(id, SEL, NSUInteger);
 static void (*orig_setSelectedViewController)(id, SEL, id);
 static void (*orig_viewDidLayoutSubviews)(id, SEL);
-static void (*orig_setSelectedItem)(id, SEL, id);
 
 // ---------- helpers ----------
 
@@ -91,44 +90,41 @@ static void XQHideView(UIView *view) {
 }
 
 // Hide custom (non-system) content inside a system UITabBar, recursively.
-// System containers (_UI*, UITabBar*) are descended into; anything inside
-// a UITabBarButton is left alone. v7: the native selected pill is a
-// plain/effect background view inside the bar (not a button, not always
-// _UI-prefixed), so only button-like leaves (control/label/image)
-// outside a system button are hidden; every other descendant is
-// restored visible so a pill hidden by an earlier pass comes back.
+// v8: back to the v6 shape that kept system icons on device. System
+// containers (_UI*, UITabBar*) are descended into and forced visible;
+// anything inside a system tab bar button (UITabBarButton or the
+// private _UITabBarButton) is forced visible and left alone. A
+// non-system subview is hidden as a whole, never descended into:
+// v7 descended into plain containers and hid their label/image/control
+// leaves, which turned out to be the system buttons' own content and
+// left an empty capsule. The selected pill is not touched separately.
 static void XQHideCustomContentInTabBar(UIView *view, BOOL insideSystemButton) {
     for (UIView *sub in view.subviews) {
         if (sub.tag == XQGlassTag) {
             XQHideView(sub);
             continue;
         }
+        if (insideSystemButton) {
+            sub.hidden = NO;
+            sub.alpha = 1;
+            sub.userInteractionEnabled = YES;
+            XQHideCustomContentInTabBar(sub, YES);
+            continue;
+        }
         if (XQIsSystemTabBarView(sub)) {
             sub.hidden = NO;
             sub.alpha = 1;
-            BOOL inButton = insideSystemButton ||
-                XQClassNameHasPrefix(sub, @"UITabBarButton");
+            sub.userInteractionEnabled = YES;
+            BOOL inButton =
+                [NSStringFromClass([sub class])
+                    containsString:@"TabBarButton"];
             XQHideCustomContentInTabBar(sub, inButton);
             continue;
         }
-        if (insideSystemButton ||
-            [sub isKindOfClass:[UIVisualEffectView class]]) {
-            sub.hidden = NO;
-            sub.alpha = 1;
-            XQHideCustomContentInTabBar(sub, insideSystemButton);
+        if ([sub isKindOfClass:[UIVisualEffectView class]]) {
             continue;
         }
-        BOOL buttonLike = [sub isKindOfClass:[UIControl class]] ||
-                          [sub isKindOfClass:[UILabel class]] ||
-                          [sub isKindOfClass:[UIImageView class]];
-        if (buttonLike) {
-            XQHideView(sub);
-        } else {
-            // Plain container/background: candidate selected pill.
-            sub.hidden = NO;
-            sub.alpha = 1;
-            XQHideCustomContentInTabBar(sub, insideSystemButton);
-        }
+        XQHideView(sub);
     }
 }
 
@@ -321,36 +317,12 @@ static void XQClearHostBackgrounds(UIView *view, UITabBar *tabBar) {
         tabBar.backgroundImage = [[UIImage alloc] init];
         tabBar.shadowImage = [[UIImage alloc] init];
         // Full-width bar background chrome: clear only the full-width
-        // background itself. v7: never hide its inners — the native
-        // selected pill lives in this subtree as a non-effect view,
-        // and hiding inners (v5/v6) removed/misplaced it. Restore
-        // every inner visible; clear only inners spanning the bar.
+        // background itself. v8: inners are not hidden or restored
+        // (pill/capsule live there; touching them broke both ways).
         for (UIView *sub in tabBar.subviews) {
             if (XQClassNameHasPrefix(sub, @"_UIBarBackground") ||
                 XQClassNameHasPrefix(sub, @"_UITabBarBackground")) {
                 XQClearViewBackground(sub);
-                sub.hidden = NO;
-                sub.alpha = 1;
-                NSMutableArray<UIView *> *stack =
-                    [NSMutableArray arrayWithObject:sub];
-                while (stack.count > 0) {
-                    UIView *current = stack.lastObject;
-                    [stack removeLastObject];
-                    for (UIView *inner in current.subviews) {
-                        if (inner.tag == XQGlassTag) {
-                            continue;
-                        }
-                        inner.hidden = NO;
-                        inner.alpha = 1;
-                        if (inner.bounds.size.width >=
-                                tabBar.bounds.size.width * 0.8 &&
-                            ![inner isKindOfClass:
-                                [UIVisualEffectView class]]) {
-                            XQClearViewBackground(inner);
-                        }
-                        [stack addObject:inner];
-                    }
-                }
             }
         }
     }
@@ -358,10 +330,11 @@ static void XQClearHostBackgrounds(UIView *view, UITabBar *tabBar) {
 
 // Tab switches must never lose the bar: hosts commonly toggle
 // hidden/alpha on the container or system bar during the switch and
-// may not trigger another layout afterwards. Force the bar, its
-// system buttons and the glass effect back visible; custom content
-// stays hidden by the callers. Bar-background chrome stays cleared
-// (only its non-effect inners were hidden, never the effect view).
+// may not trigger another layout afterwards. v8: force the bar and
+// its entire subtree (system buttons, icons, labels, glass effect)
+// visible. Custom content inside the bar is re-hidden by the caller
+// right after this (XQHideCustomButtonsInWindow runs last in every
+// layout branch), so restoring everything here cannot resurrect it.
 static void XQEnsureBarVisible(UIView *view, UITabBar *tabBar) {
     view.hidden = NO;
     view.alpha = 1;
@@ -378,62 +351,12 @@ static void XQEnsureBarVisible(UIView *view, UITabBar *tabBar) {
             if (sub.tag == XQGlassTag) {
                 continue;
             }
-            BOOL buttonLike = [sub isKindOfClass:[UIControl class]] ||
-                              [sub isKindOfClass:[UILabel class]] ||
-                              [sub isKindOfClass:[UIImageView class]];
-            if (XQIsSystemTabBarView(sub) ||
-                [sub isKindOfClass:[UIVisualEffectView class]] ||
-                !buttonLike) {
-                // Includes plain background containers: the selected
-                // pill must come back visible (v7).
-                sub.hidden = NO;
-                sub.alpha = 1;
-                [stack addObject:sub];
-            }
+            sub.hidden = NO;
+            sub.alpha = 1;
+            sub.userInteractionEnabled = YES;
+            [stack addObject:sub];
         }
     }
-}
-
-// v7: host page switching does not necessarily update the system
-// bar's selectedItem, so the native pill stayed on the first tab /
-// between tabs. Sync it from the tab bar controller's index and
-// force a relayout so the pill moves to the selected button.
-static UITabBarController *XQFindTabBarController(UIViewController *vc) {
-    if ([vc isKindOfClass:[UITabBarController class]]) {
-        return (UITabBarController *)vc;
-    }
-    for (UIViewController *child in vc.childViewControllers) {
-        UITabBarController *found = XQFindTabBarController(child);
-        if (found != nil) {
-            return found;
-        }
-    }
-    if (vc.presentedViewController != nil) {
-        return XQFindTabBarController(vc.presentedViewController);
-    }
-    return nil;
-}
-
-static void XQSyncSelectedPill(UIWindow *window) {
-    if (window == nil) {
-        return;
-    }
-    UITabBar *tabBar = XQFindSystemTabBar(window);
-    if (tabBar == nil || tabBar.items.count == 0) {
-        return;
-    }
-    UITabBarController *controller =
-        XQFindTabBarController(window.rootViewController);
-    if (controller != nil) {
-        NSUInteger index = controller.selectedIndex;
-        if (index < tabBar.items.count &&
-            tabBar.selectedItem != tabBar.items[index]) {
-            tabBar.selectedItem = tabBar.items[index];
-        }
-    }
-    [tabBar setNeedsLayout];
-    [tabBar layoutIfNeeded];
-    [tabBar setNeedsDisplay];
 }
 
 static void XQRemoveCapsule(UIView *view) {
@@ -732,7 +655,6 @@ static void xq_kgoTabBarLayoutSubviews(id self, SEL _cmd) {
 static void XQHealBarsInView(UIView *view) {
     if ([view isKindOfClass:[UIWindow class]]) {
         XQNormalizePageBottoms((UIWindow *)view);
-        XQSyncSelectedPill((UIWindow *)view);
     }
     NSString *className = NSStringFromClass([view class]);
     BOOL isHostBar = [className isEqualToString:@"CYTabBar"] ||
@@ -790,21 +712,11 @@ static void xq_kgoDidMoveToWindow(id self, SEL _cmd) {
 
 static void xq_setSelectedIndex(id self, SEL _cmd, NSUInteger index) {
     orig_setSelectedIndex(self, _cmd, index);
-    XQSyncSelectedPill(((UITabBarController *)self).view.window);
     XQScheduleBarHeal();
 }
 
 static void xq_setSelectedViewController(id self, SEL _cmd, id controller) {
     orig_setSelectedViewController(self, _cmd, controller);
-    XQSyncSelectedPill(((UITabBarController *)self).view.window);
-    XQScheduleBarHeal();
-}
-
-static void xq_setSelectedItem(id self, SEL _cmd, id item) {
-    orig_setSelectedItem(self, _cmd, item);
-    UITabBar *tabBar = (UITabBar *)self;
-    [tabBar setNeedsLayout];
-    [tabBar layoutIfNeeded];
     XQScheduleBarHeal();
 }
 
@@ -884,10 +796,6 @@ static void XiqueerLiquidGlassInit(void) {
                      @selector(setSelectedViewController:),
                      (IMP)xq_setSelectedViewController,
                      (IMP *)&orig_setSelectedViewController);
-        XQHookMethod([UITabBar class],
-                     @selector(setSelectedItem:),
-                     (IMP)xq_setSelectedItem,
-                     (IMP *)&orig_setSelectedItem);
         XQHookMethod([UIViewController class],
                      @selector(viewDidLayoutSubviews),
                      (IMP)xq_viewDidLayoutSubviews,

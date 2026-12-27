@@ -37,3 +37,12 @@ v5 另含：去掉原 App 自带底栏灰色区域只留玻璃胶囊；切换 ta
 ## 构建
 
 GitHub Actions（macos-15）自动构建并发布 Release，本地 `make` 亦可。
+
+## v7 修复
+
+v6 双份没了，但当前选中 tab 没有原生液态玻璃灰底衬 pill，或
+pill 不跟随切换。根因：清底栏背景时把 `_UITabBarBackground`
+内的非 effect 子视图全藏了，选中 pill 就在那层；宿主切 tab
+也不一定同步系统底栏 `selectedItem`。v7 只清全宽背景本身、
+恢复 pill 子树可见，底栏内只藏按钮类叶子；切 tab 后把
+`selectedItem` 对齐控制器索引并强制重布局。

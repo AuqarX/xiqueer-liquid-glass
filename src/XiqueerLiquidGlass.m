@@ -1,4 +1,4 @@
-// XiqueerLiquidGlass-5 — reconstructed from XiqueerLiquidGlass-3.dylib
+// XiqueerLiquidGlass-6 — reconstructed from XiqueerLiquidGlass-3.dylib
 // (70,544 bytes, arm64) and fixed for the double tab bar.
 //
 // What -3 did (reverse-engineered, see README):
@@ -17,7 +17,7 @@
 // them, and step 2 added a second capsule. Result: system buttons +
 // custom buttons, offset from each other, two capsule outlines.
 //
-// Fix in -5: one source of truth per hierarchy.
+// Fix in -5/-6: one source of truth per hierarchy.
 //   - If a UITabBar with items exists inside CYTabBar (or self is one),
 //     the system bar is the only bar: no plugin capsule, and custom
 //     button content outside the system buttons is hidden recursively.
@@ -142,6 +142,106 @@ static void XQHideCustomContentOutsideTabBar(UIView *view, UITabBar *tabBar) {
             XQHideCustomContentOutsideTabBar(sub, tabBar);
         } else {
             XQHideView(sub);
+        }
+    }
+}
+
+// v6: on device the custom buttons survived v5, so they live outside
+// both the CY/KGO container and the system tab bar subtree (a host
+// overlay elsewhere in the window), or the host re-shows them after
+// layout. Scan the whole window for button-like views overlapping
+// the system bar's row and force-hide them; callers re-run this on
+// every layout, page layout and tab switch so a host restore is
+// undone again. Page content is protected: scroll-view subtrees are
+// never descended into, candidates must overlap the bar row, and a
+// lone candidate is only hidden when it is tab-named or a container
+// holding several icon/text pieces (a floating action button or a
+// page button that merely sits near the bottom survives).
+static void XQCountIconText(UIView *view, NSInteger *labels,
+                            NSInteger *images, NSInteger *controls) {
+    for (UIView *sub in view.subviews) {
+        if ([sub isKindOfClass:[UILabel class]]) {
+            (*labels)++;
+        } else if ([sub isKindOfClass:[UIImageView class]]) {
+            (*images)++;
+        } else if ([sub isKindOfClass:[UIControl class]] &&
+                   !XQIsSystemTabBarView(sub)) {
+            (*controls)++;
+        }
+        XQCountIconText(sub, labels, images, controls);
+    }
+}
+
+static void XQCollectCustomButtons(UIView *view, UIWindow *window,
+                                   CGRect zone, UITabBar *tabBar,
+                                   NSMutableArray<UIView *> *out) {
+    for (UIView *sub in view.subviews) {
+        if (sub == tabBar || sub.tag == XQGlassTag) {
+            continue;
+        }
+        if (XQContainsView(sub, tabBar)) {
+            XQCollectCustomButtons(sub, window, zone, tabBar, out);
+            continue;
+        }
+        if ([sub isKindOfClass:[UIScrollView class]]) {
+            continue;
+        }
+        CGRect frame = [sub convertRect:sub.bounds toView:window];
+        BOOL inZone = CGRectIntersectsRect(frame, zone) &&
+                      frame.size.width > 0 && frame.size.width <= 220 &&
+                      frame.size.height > 0 && frame.size.height <= 110;
+        if (inZone && !XQIsSystemTabBarView(sub) &&
+            ![sub isKindOfClass:[UIVisualEffectView class]]) {
+            NSString *className = NSStringFromClass([sub class]);
+            BOOL tabNamed = [className containsString:@"Tab"];
+            BOOL leafLike = [sub isKindOfClass:[UIControl class]] ||
+                            [sub isKindOfClass:[UILabel class]] ||
+                            [sub isKindOfClass:[UIImageView class]];
+            BOOL containerLike = NO;
+            if (!leafLike && frame.size.width >= 30 &&
+                frame.size.height >= 30) {
+                NSInteger labels = 0, images = 0, controls = 0;
+                XQCountIconText(sub, &labels, &images, &controls);
+                containerLike = controls >= 1 ||
+                                (labels >= 1 && images >= 1);
+            }
+            if (tabNamed || leafLike || containerLike) {
+                [out addObject:sub];
+                continue;
+            }
+        }
+        XQCollectCustomButtons(sub, window, zone, tabBar, out);
+    }
+}
+
+static void XQHideCustomButtonsInWindow(UIWindow *window) {
+    if (window == nil) {
+        return;
+    }
+    UITabBar *tabBar = XQFindSystemTabBar(window);
+    if (tabBar == nil) {
+        return; // no system bar: custom buttons are the only bar
+    }
+    XQHideCustomContentInTabBar(tabBar, NO);
+    CGRect barFrame = [tabBar convertRect:tabBar.bounds toView:window];
+    CGFloat zoneTop = barFrame.size.height > 0
+        ? MAX(CGRectGetMinY(barFrame) - 36, 0)
+        : window.bounds.size.height - 140;
+    CGRect zone = CGRectMake(0, zoneTop, window.bounds.size.width,
+                             window.bounds.size.height - zoneTop);
+    NSMutableArray<UIView *> *candidates = [NSMutableArray array];
+    XQCollectCustomButtons(window, window, zone, tabBar, candidates);
+    for (UIView *candidate in candidates) {
+        BOOL hide = candidates.count >= 2;
+        if (!hide) {
+            NSString *className = NSStringFromClass([candidate class]);
+            NSInteger labels = 0, images = 0, controls = 0;
+            XQCountIconText(candidate, &labels, &images, &controls);
+            hide = [className containsString:@"Tab"] ||
+                   controls >= 2 || labels + images >= 2;
+        }
+        if (hide) {
+            XQHideView(candidate);
         }
     }
 }
@@ -465,6 +565,9 @@ static void XQNormalizePageBottoms(UIWindow *window) {
             [stack addObject:sub];
         }
     }
+    // Custom overlay buttons anywhere in the window row: hide last,
+    // after anchoring, so the zone matches the final bar position.
+    XQHideCustomButtonsInWindow(window);
 }
 
 // ---------- hooks ----------
@@ -499,6 +602,7 @@ static void xq_cyTabBarLayoutSubviews(id self, SEL _cmd) {
         XQHideCustomContentInTabBar(tabBar, NO);
         XQClearHostBackgrounds(view, tabBar);
         XQEnsureBarVisible(view, tabBar);
+        XQHideCustomButtonsInWindow(view.window);
     } else {
         XQApplyGlassCapsuleToView(view);
         XQClearHostBackgrounds(view, nil);
@@ -516,6 +620,7 @@ static void xq_kgoTabBarLayoutSubviews(id self, SEL _cmd) {
         XQHideCustomContentInTabBar(view, NO);
         XQClearHostBackgrounds(view, (UITabBar *)view);
         XQEnsureBarVisible(view, (UITabBar *)view);
+        XQHideCustomButtonsInWindow(view.window);
     } else {
         UITabBar *tabBar = XQFindSystemTabBar(view);
         if (tabBar != nil) {
@@ -524,6 +629,7 @@ static void xq_kgoTabBarLayoutSubviews(id self, SEL _cmd) {
             XQHideCustomContentInTabBar(tabBar, NO);
             XQClearHostBackgrounds(view, tabBar);
             XQEnsureBarVisible(view, tabBar);
+        XQHideCustomButtonsInWindow(view.window);
         } else {
             XQApplyGlassCapsuleToView(view);
             XQClearHostBackgrounds(view, nil);
@@ -565,6 +671,15 @@ static void XQScheduleBarHeal(void) {
     });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                  (int64_t)(0.35 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        for (UIWindow *window in [UIApplication sharedApplication].windows) {
+            XQHealBarsInView(window);
+        }
+    });
+    // Hosts that restore their custom buttons late in the switch
+    // (animation completion) get one more pass.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(1.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         for (UIWindow *window in [UIApplication sharedApplication].windows) {
             XQHealBarsInView(window);

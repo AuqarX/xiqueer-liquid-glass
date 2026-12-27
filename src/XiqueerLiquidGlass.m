@@ -51,6 +51,7 @@ static BOOL XQClassNameHasPrefix(id obj, NSString *prefix) {
 
 static BOOL XQIsSystemTabBarView(UIView *view) {
     return XQClassNameHasPrefix(view, @"_UI") ||
+           XQClassNameHasPrefix(view, @"_Tt") ||
            XQClassNameHasPrefix(view, @"UITabBar");
 }
 
@@ -314,8 +315,23 @@ static void XQClearHostBackgrounds(UIView *view, UITabBar *tabBar) {
         XQClearViewBackground(tabBar);
         tabBar.barTintColor = [UIColor clearColor];
         tabBar.translucent = YES;
-        tabBar.backgroundImage = [[UIImage alloc] init];
-        tabBar.shadowImage = [[UIImage alloc] init];
+        if (@available(iOS 15.0, *)) {
+            if (tabBar.standardAppearance.shadowColor != nil ||
+                tabBar.standardAppearance.shadowImage != nil) {
+                UITabBarAppearance *app = [tabBar.standardAppearance copy];
+                app.shadowColor = nil;
+                app.shadowImage = nil;
+                tabBar.standardAppearance = app;
+            }
+            if (tabBar.scrollEdgeAppearance != nil &&
+                (tabBar.scrollEdgeAppearance.shadowColor != nil ||
+                 tabBar.scrollEdgeAppearance.shadowImage != nil)) {
+                UITabBarAppearance *app = [tabBar.scrollEdgeAppearance copy];
+                app.shadowColor = nil;
+                app.shadowImage = nil;
+                tabBar.scrollEdgeAppearance = app;
+            }
+        }
         // Full-width bar background chrome: clear only the full-width
         // background itself. v8: inners are not hidden or restored
         // (pill/capsule live there; touching them broke both ways).
@@ -470,7 +486,7 @@ static BOOL XQIsHostBarView(UIView *view) {
 static void XQClearBottomStripsInView(UIView *view, UIWindow *window) {
     for (UIView *sub in view.subviews) {
         if (sub.tag == XQGlassTag || XQIsHostBarView(sub) ||
-            [sub isKindOfClass:[UITabBar class]]) {
+            XQIsSystemTabBarView(sub)) {
             continue;
         }
         CGRect frame = [sub convertRect:sub.bounds toView:window];
@@ -710,13 +726,29 @@ static void xq_kgoDidMoveToWindow(id self, SEL _cmd) {
     }
 }
 
+static void XQSyncSelectedTabBarItem(UITabBarController *tbc) {
+    if (![tbc isKindOfClass:[UITabBarController class]]) {
+        return;
+    }
+    NSUInteger idx = tbc.selectedIndex;
+    UITabBar *bar = tbc.tabBar;
+    if (bar != nil && idx < bar.items.count) {
+        UITabBarItem *target = bar.items[idx];
+        if (bar.selectedItem != target) {
+            bar.selectedItem = target;
+        }
+    }
+}
+
 static void xq_setSelectedIndex(id self, SEL _cmd, NSUInteger index) {
     orig_setSelectedIndex(self, _cmd, index);
+    XQSyncSelectedTabBarItem((UITabBarController *)self);
     XQScheduleBarHeal();
 }
 
 static void xq_setSelectedViewController(id self, SEL _cmd, id controller) {
     orig_setSelectedViewController(self, _cmd, controller);
+    XQSyncSelectedTabBarItem((UITabBarController *)self);
     XQScheduleBarHeal();
 }
 

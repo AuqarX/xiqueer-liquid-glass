@@ -1,0 +1,22 @@
+name: Build dylib
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile XiqueerLiquidGlass.dylib (arm64)
+        run: make
+      - name: Publish Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v4"
+          gh release create "$TAG" XiqueerLiquidGlass.dylib \
+            --title "XiqueerLiquidGlass v4" \
+            --notes "喜鹊儿液态玻璃底栏插件 v4：修复双底栏重叠，只留一份。" \
+            || gh release upload "$TAG" XiqueerLiquidGlass.dylib --clobber

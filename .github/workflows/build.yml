@@ -15,8 +15,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="v7"
+          TAG="v8"
           gh release create "$TAG" XiqueerLiquidGlass.dylib \
-            --title "XiqueerLiquidGlass v7" \
-            --notes "喜鹊儿液态玻璃底栏插件 v7：恢复原生选中 pill 并同步选中态位置，含 v6 全窗口隐藏自定义按钮、v5 去灰条、切 tab 常驻、四页底部统一。" \
+            --title "XiqueerLiquidGlass v8" \
+            --notes "喜鹊儿液态玻璃底栏插件 v8：回退 v7 同步逻辑、系统按钮强制可见（v7 真机 tab 图标全没），含 v6 全窗口隐藏自定义按钮、v5 去灰条、切 tab 常驻、四页底部统一。" \
             || gh release upload "$TAG" XiqueerLiquidGlass.dylib --clobber

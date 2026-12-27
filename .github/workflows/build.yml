@@ -15,8 +15,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="v4"
+          TAG="v5"
           gh release create "$TAG" XiqueerLiquidGlass.dylib \
-            --title "XiqueerLiquidGlass v4" \
-            --notes "喜鹊儿液态玻璃底栏插件 v4：修复双底栏重叠，只留一份。" \
+            --title "XiqueerLiquidGlass v5" \
+            --notes "喜鹊儿液态玻璃底栏插件 v5：修复双底栏重叠，只留一份。" \
             || gh release upload "$TAG" XiqueerLiquidGlass.dylib --clobber
